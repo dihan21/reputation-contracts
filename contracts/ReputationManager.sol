@@ -3,6 +3,7 @@ pragma solidity ^0.8.20;
 
 contract ReputationManager {
     address public owner;
+    uint256 public constant EQUIVOCATION_EXCLUSION_CYCLES = 2;
 
     struct ValidatorStats {
         uint256 observedBlocks;
@@ -19,9 +20,27 @@ contract ReputationManager {
         bool active;
     }
 
+    struct EquivocationEvidence {
+        bytes32 evidenceId;
+        address validator;
+        uint256 blockHeight;
+        uint256 roundNumber;
+        uint256 inclusionBlock;
+        uint256 activationCycle;
+        bytes firstPrepare;
+        bytes secondPrepare;
+        address reporter;
+        bool exists;
+    }
+
     mapping(address => ValidatorStats) private stats;
     address[] private validators;
     mapping(address => bool) private exists;
+
+    mapping(bytes32 => EquivocationEvidence) private equivocationEvidences;
+    bytes32[] private equivocationEvidenceIds;
+    mapping(address => bytes32[]) private validatorEquivocationIds;
+    mapping(bytes32 => bool) private recordedEvidencePairs;
 
     event ValidatorRegistered(address indexed validator);
     event ValidatorDeactivated(address indexed validator);
@@ -31,6 +50,15 @@ contract ReputationManager {
     event SelectionRecorded(address indexed validator, uint256 blockNumber);
     event SuccessfulVoteRecorded(address indexed validator, uint256 blockNumber);
     event UnsuccessfulVoteRecorded(address indexed validator, uint256 blockNumber);
+    event EquivocationEvidenceRecorded(
+        bytes32 indexed evidenceId,
+        address indexed validator,
+        uint256 blockHeight,
+        uint256 roundNumber,
+        uint256 inclusionBlock,
+        uint256 activationCycle,
+        address indexed reporter
+    );
 
     modifier onlyOwner() {
         require(msg.sender == owner, "Not owner");
@@ -209,5 +237,181 @@ contract ReputationManager {
         }
 
         return activeValidators;
+    }
+
+    function computeEvidenceId(
+        address validator,
+        uint256 blockHeight,
+        uint256 roundNumber,
+        bytes calldata firstPrepare,
+        bytes calldata secondPrepare
+    ) public pure returns (bytes32) {
+        require(blockHeight <= type(uint64).max && roundNumber <= type(uint64).max, "Height or round overflow");
+        bytes32 firstHash = keccak256(firstPrepare);
+        bytes32 secondHash = keccak256(secondPrepare);
+        (bytes32 canonicalFirstHash, bytes32 canonicalSecondHash) =
+            _isLexicographicallyLessOrEqual(firstPrepare, secondPrepare)
+                ? (firstHash, secondHash)
+                : (secondHash, firstHash);
+        return keccak256(
+            abi.encodePacked(
+                validator,
+                uint64(blockHeight),
+                uint64(roundNumber),
+                canonicalFirstHash,
+                canonicalSecondHash
+            )
+        );
+    }
+
+    function _isLexicographicallyLessOrEqual(
+        bytes calldata a,
+        bytes calldata b
+    ) internal pure returns (bool) {
+        uint256 minLen = a.length < b.length ? a.length : b.length;
+        for (uint256 i = 0; i < minLen; i++) {
+            if (a[i] != b[i]) {
+                return a[i] < b[i];
+            }
+        }
+        return a.length <= b.length;
+    }
+
+    function recordEquivocationEvidence(
+        address validator,
+        bytes32 evidenceId,
+        uint256 blockHeight,
+        uint256 roundNumber,
+        bytes calldata firstPrepare,
+        bytes calldata secondPrepare
+    ) external onlyRegisteredActiveValidator {
+        require(validator != address(0), "Invalid validator");
+        require(exists[validator], "Unknown validator");
+        require(evidenceId != bytes32(0), "Invalid evidence ID");
+        require(blockHeight > 0 && blockHeight <= block.number, "Invalid or future block height");
+        require(blockHeight <= type(uint64).max && roundNumber <= type(uint64).max, "Height or round overflow");
+        require(firstPrepare.length > 0 && secondPrepare.length > 0, "Empty PREPARE evidence");
+
+        bytes32 firstHash = keccak256(firstPrepare);
+        bytes32 secondHash = keccak256(secondPrepare);
+        require(firstHash != secondHash, "Identical PREPARE messages");
+
+        bytes32 expectedEvidenceId = computeEvidenceId(
+            validator, blockHeight, roundNumber, firstPrepare, secondPrepare
+        );
+        require(evidenceId == expectedEvidenceId, "Evidence ID mismatch");
+        require(!equivocationEvidences[evidenceId].exists, "Duplicate evidence");
+
+        bytes32 pairKey = firstHash < secondHash
+            ? keccak256(abi.encodePacked(validator, blockHeight, roundNumber, firstHash, secondHash))
+            : keccak256(abi.encodePacked(validator, blockHeight, roundNumber, secondHash, firstHash));
+        require(!recordedEvidencePairs[pairKey], "Duplicate evidence");
+
+        uint256 inclusionBlock = block.number;
+        uint256 activationCycle = inclusionBlock + 1;
+
+        equivocationEvidences[evidenceId] = EquivocationEvidence({
+            evidenceId: evidenceId,
+            validator: validator,
+            blockHeight: blockHeight,
+            roundNumber: roundNumber,
+            inclusionBlock: inclusionBlock,
+            activationCycle: activationCycle,
+            firstPrepare: firstPrepare,
+            secondPrepare: secondPrepare,
+            reporter: msg.sender,
+            exists: true
+        });
+        equivocationEvidenceIds.push(evidenceId);
+        validatorEquivocationIds[validator].push(evidenceId);
+        recordedEvidencePairs[pairKey] = true;
+
+        emit EquivocationEvidenceRecorded(
+            evidenceId,
+            validator,
+            blockHeight,
+            roundNumber,
+            inclusionBlock,
+            activationCycle,
+            msg.sender
+        );
+    }
+
+    function getEquivocationCount() external view returns (uint256) {
+        return equivocationEvidenceIds.length;
+    }
+
+    function getEquivocationEvidenceIdAt(uint256 index) external view returns (bytes32) {
+        require(index < equivocationEvidenceIds.length, "Index out of bounds");
+        return equivocationEvidenceIds[index];
+    }
+
+    function getValidatorEquivocationIds(address validator) external view returns (bytes32[] memory) {
+        return validatorEquivocationIds[validator];
+    }
+
+    function getEquivocationEvidence(bytes32 evidenceId)
+        external
+        view
+        returns (
+            address validator,
+            uint256 blockHeight,
+            uint256 roundNumber,
+            uint256 inclusionBlock,
+            uint256 activationCycle,
+            bytes memory firstPrepare,
+            bytes memory secondPrepare,
+            address reporter,
+            bool evidenceExists
+        )
+    {
+        EquivocationEvidence storage ev = equivocationEvidences[evidenceId];
+        return (
+            ev.validator,
+            ev.blockHeight,
+            ev.roundNumber,
+            ev.inclusionBlock,
+            ev.activationCycle,
+            ev.firstPrepare,
+            ev.secondPrepare,
+            ev.reporter,
+            ev.exists
+        );
+    }
+
+    function isValidatorExcluded(address validator, uint256 selectionCycle)
+        public
+        view
+        returns (bool)
+    {
+        bytes32[] storage ids = validatorEquivocationIds[validator];
+        for (uint256 i = 0; i < ids.length; i++) {
+            EquivocationEvidence storage ev = equivocationEvidences[ids[i]];
+            if (selectionCycle >= ev.activationCycle
+                && selectionCycle < ev.activationCycle + EQUIVOCATION_EXCLUSION_CYCLES) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function getExclusionWindow(address validator, uint256 selectionCycle)
+        external
+        view
+        returns (
+            bool excluded,
+            uint256 activationCycle,
+            uint256 expiryCycle
+        )
+    {
+        bytes32[] storage ids = validatorEquivocationIds[validator];
+        for (uint256 i = 0; i < ids.length; i++) {
+            EquivocationEvidence storage ev = equivocationEvidences[ids[i]];
+            uint256 endCycle = ev.activationCycle + EQUIVOCATION_EXCLUSION_CYCLES;
+            if (selectionCycle >= ev.activationCycle && selectionCycle < endCycle) {
+                return (true, ev.activationCycle, endCycle);
+            }
+        }
+        return (false, 0, 0);
     }
 }
